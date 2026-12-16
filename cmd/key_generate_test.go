@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -226,6 +227,12 @@ func TestKeyGenerateTypeArgs(t *testing.T) {
 		{"ed25519", "ed25519", []string{"--type", "ed25519"}, []string{"-t", "ed25519", "-C", "Trellis deploy"}},
 		{"ecdsa", "ecdsa", []string{"--type", "ecdsa"}, []string{"-t", "ecdsa", "-b", "384", "-C", "Trellis deploy"}},
 		{"rsa", "rsa", []string{"--type", "rsa"}, []string{"-t", "rsa", "-b", "4096", "-C", "Trellis deploy"}},
+		{"rsa_3072", "rsa", []string{"--type", "rsa", "--bits", "3072"}, []string{"-t", "rsa", "-b", "3072", "-C", "Trellis deploy"}},
+		{"rsa_16384", "rsa", []string{"--type", "rsa", "--bits", "16384"}, []string{"-t", "rsa", "-b", "16384", "-C", "Trellis deploy"}},
+		{"rsa_leading_zero", "rsa", []string{"--type", "rsa", "--bits", "010000"}, []string{"-t", "rsa", "-b", "10000", "-C", "Trellis deploy"}},
+		{"rsa_padded", "rsa", []string{"--type", "rsa", "--bits", " 3072 "}, []string{"-t", "rsa", "-b", "3072", "-C", "Trellis deploy"}},
+		{"ecdsa_256", "ecdsa", []string{"--type", "ecdsa", "--bits", "256"}, []string{"-t", "ecdsa", "-b", "256", "-C", "Trellis deploy"}},
+		{"ecdsa_521", "ecdsa", []string{"--type", "ecdsa", "--bits", "521"}, []string{"-t", "ecdsa", "-b", "521", "-C", "Trellis deploy"}},
 		{"uppercase", "ecdsa", []string{"--type", "ECDSA"}, []string{"-t", "ecdsa", "-b", "384", "-C", "Trellis deploy"}},
 		{"padded", "ed25519", []string{"--type", " ed25519 "}, []string{"-t", "ed25519", "-C", "Trellis deploy"}},
 	}
@@ -385,6 +392,304 @@ func TestParseAnsibleHosts(t *testing.T) {
 
 	if !reflect.DeepEqual(hosts, expectedHosts) {
 		t.Errorf("expected hosts %q to equal %q", hosts, expectedHosts)
+	}
+}
+
+func TestKeyGenerateInvalidBits(t *testing.T) {
+	cases := []struct {
+		name     string
+		args     []string
+		expected string
+	}{
+		{"rsa_below_minimum", []string{"--type", "rsa", "--bits", "3071"}, "Error: invalid rsa key size 3071. Must be between 3072 and 16384"},
+		{"rsa_2048", []string{"--type", "rsa", "--bits", "2048"}, "Error: invalid rsa key size 2048. Must be between 3072 and 16384"},
+		{"rsa_above_maximum", []string{"--type", "rsa", "--bits", "16385"}, "Error: invalid rsa key size 16385. Must be between 3072 and 16384"},
+		{"rsa_zero", []string{"--type", "rsa", "--bits", "0"}, "Error: invalid rsa key size 0. Must be between 3072 and 16384"},
+		{"rsa_negative", []string{"--type", "rsa", "--bits", "-1"}, "Error: invalid rsa key size -1. Must be between 3072 and 16384"},
+		{"ecdsa_unsupported", []string{"--type", "ecdsa", "--bits", "400"}, "Error: invalid ecdsa key size 400. Valid sizes: 256, 384, 521"},
+		{"ecdsa_zero", []string{"--type", "ecdsa", "--bits", "0"}, "Error: invalid ecdsa key size 0. Valid sizes: 256, 384, 521"},
+		{"ed25519_fixed", []string{"--type", "ed25519", "--bits", "256"}, "Error: --bits cannot be used with ed25519 keys (the size is fixed). Use --type ecdsa or rsa"},
+		{"ed25519_zero", []string{"--type", "ed25519", "--bits", "0"}, "Error: --bits cannot be used with ed25519 keys (the size is fixed). Use --type ecdsa or rsa"},
+		{"default_type_fixed", []string{"--bits", "4096"}, "Error: --bits cannot be used with ed25519 keys (the size is fixed). Use --type ecdsa or rsa"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			defer trellis.LoadFixtureProject(t)()
+			trellis := trellis.NewTrellis()
+
+			tmpDir := t.TempDir()
+
+			mockExecCommand := func(command string, args []string) *exec.Cmd {
+				cs := []string{"-test.run=TestKeyGenerateHelperProcess", "--", command}
+				cs = append(cs, args...)
+				cmd := exec.Command(os.Args[0], cs...)
+				cmd.Env = []string{"GO_WANT_HELPER_PROCESS=1", fmt.Sprintf("GO_TEST_HELPER_TMP_PATH=%s", tmpDir)}
+				return cmd
+			}
+
+			command.Mock(mockExecCommand)
+			defer command.Restore()
+
+			ui := cli.NewMockUi()
+			keyGenerateCommand := NewKeyGenerateCommand(ui, trellis)
+
+			code := keyGenerateCommand.Run(slices.Concat(tc.args, []string{"--path", tmpDir, "--no-github"}))
+
+			if code != 1 {
+				t.Errorf("expected code %d to be %d", code, 1)
+			}
+
+			combined := ui.OutputWriter.String() + ui.ErrorWriter.String()
+
+			if !strings.Contains(combined, tc.expected) {
+				t.Errorf("expected output %q to contain %q", combined, tc.expected)
+			}
+
+			entries, err := os.ReadDir(tmpDir)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			if len(entries) != 0 {
+				t.Errorf("expected ssh-keygen not to run and no files to be created, got %d", len(entries))
+			}
+		})
+	}
+}
+
+func TestKeyGenerateNonStandardBitsWarning(t *testing.T) {
+	cases := []struct {
+		name     string
+		args     []string
+		expected string
+	}{
+		{"default", []string{"--type", "rsa"}, ""},
+		{"standard_rsa", []string{"--type", "rsa", "--bits", "8192"}, ""},
+		{"standard_ecdsa", []string{"--type", "ecdsa", "--bits", "521"}, ""},
+		{"non_standard_rsa", []string{"--type", "rsa", "--bits", "3584"}, "Warning: 3584 is not a standard rsa key size (standard sizes: 3072, 4096 or 8192)."},
+		{"odd_rsa", []string{"--type", "rsa", "--bits", "4097"}, "Warning: 4097 is not a standard rsa key size (standard sizes: 3072, 4096 or 8192)."},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			defer trellis.LoadFixtureProject(t)()
+			trellis := trellis.NewTrellis()
+
+			tmpDir := t.TempDir()
+
+			mockExecCommand := func(command string, args []string) *exec.Cmd {
+				cs := []string{"-test.run=TestKeyGenerateHelperProcess", "--", command}
+				cs = append(cs, args...)
+				cmd := exec.Command(os.Args[0], cs...)
+				cmd.Env = []string{"GO_WANT_HELPER_PROCESS=1", fmt.Sprintf("GO_TEST_HELPER_TMP_PATH=%s", tmpDir)}
+				return cmd
+			}
+
+			command.Mock(mockExecCommand)
+			defer command.Restore()
+
+			ui := cli.NewMockUi()
+			keyGenerateCommand := NewKeyGenerateCommand(ui, trellis)
+
+			code := keyGenerateCommand.Run(slices.Concat(tc.args, []string{"--path", tmpDir, "--no-github"}))
+
+			if code != 0 {
+				t.Errorf("expected code %d to be %d", code, 0)
+			}
+
+			warnings := ui.ErrorWriter.String()
+
+			if tc.expected == "" {
+				if strings.Contains(warnings, "is not a standard") {
+					t.Errorf("expected no warning, got %q", warnings)
+				}
+
+				return
+			}
+
+			if !strings.Contains(warnings, tc.expected) {
+				t.Errorf("expected warnings %q to contain %q", warnings, tc.expected)
+			}
+
+			note := "The size of the generated key is not guaranteed to match the requested size."
+			if !strings.Contains(warnings, note) {
+				t.Errorf("expected warnings %q to contain %q", warnings, note)
+			}
+		})
+	}
+}
+
+func TestKeyGenerateLargeKeyNotice(t *testing.T) {
+	cases := []struct {
+		name      string
+		args      []string
+		hasNotice bool
+	}{
+		{"default_rsa", []string{"--type", "rsa"}, false},
+		{"rsa_8192", []string{"--type", "rsa", "--bits", "8192"}, true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			defer trellis.LoadFixtureProject(t)()
+			trellis := trellis.NewTrellis()
+
+			tmpDir := t.TempDir()
+
+			mockExecCommand := func(command string, args []string) *exec.Cmd {
+				cs := []string{"-test.run=TestKeyGenerateHelperProcess", "--", command}
+				cs = append(cs, args...)
+				cmd := exec.Command(os.Args[0], cs...)
+				cmd.Env = []string{"GO_WANT_HELPER_PROCESS=1", fmt.Sprintf("GO_TEST_HELPER_TMP_PATH=%s", tmpDir)}
+				return cmd
+			}
+
+			command.Mock(mockExecCommand)
+			defer command.Restore()
+
+			ui := cli.NewMockUi()
+			keyGenerateCommand := NewKeyGenerateCommand(ui, trellis)
+
+			code := keyGenerateCommand.Run(slices.Concat(tc.args, []string{"--path", tmpDir, "--no-github"}))
+
+			if code != 0 {
+				t.Errorf("expected code %d to be %d", code, 0)
+			}
+
+			hasNotice := strings.Contains(ui.OutputWriter.String(), "this can take a while")
+
+			if hasNotice != tc.hasNotice {
+				t.Errorf("expected notice to be %t, output: %q", tc.hasNotice, ui.OutputWriter.String())
+			}
+		})
+	}
+}
+
+func TestKeyGenerateWarningNotShownWhenKeysExist(t *testing.T) {
+	defer trellis.LoadFixtureProject(t)()
+	trellis := trellis.NewTrellis()
+
+	tmpDir := t.TempDir()
+
+	privateKeyPath := filepath.Join(tmpDir, "trellis_example_com_rsa")
+	if err := os.WriteFile(privateKeyPath, []byte{}, 0666); err != nil {
+		t.Fatal(err)
+	}
+
+	ui := cli.NewMockUi()
+	keyGenerateCommand := NewKeyGenerateCommand(ui, trellis)
+
+	code := keyGenerateCommand.Run([]string{"--type", "rsa", "--bits", "3584", "--path", tmpDir, "--no-github"})
+
+	if code != 1 {
+		t.Errorf("expected code %d to be %d", code, 1)
+	}
+
+	if strings.Contains(ui.ErrorWriter.String(), "is not a standard") {
+		t.Errorf("expected no size warning when keys already exist, got %q", ui.ErrorWriter.String())
+	}
+}
+
+func TestKeyGenerateBitsNotANumber(t *testing.T) {
+	cases := []struct {
+		name  string
+		value string
+	}{
+		{"letters", "abc"},
+		{"hex", "0x1000"},
+		{"underscore", "3_072"},
+		{"empty", ""},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			defer trellis.LoadFixtureProject(t)()
+			trellis := trellis.NewTrellis()
+
+			tmpDir := t.TempDir()
+
+			ui := cli.NewMockUi()
+			keyGenerateCommand := NewKeyGenerateCommand(ui, trellis)
+
+			code := keyGenerateCommand.Run([]string{"--type", "rsa", fmt.Sprintf("--bits=%s", tc.value), "--path", tmpDir, "--no-github"})
+
+			if code != 1 {
+				t.Errorf("expected code %d to be %d", code, 1)
+			}
+
+			combined := ui.OutputWriter.String() + ui.ErrorWriter.String()
+			expected := fmt.Sprintf("Error: invalid --bits value %q. Use a whole number", tc.value)
+
+			if !strings.Contains(combined, expected) {
+				t.Errorf("expected output %q to contain %q", combined, expected)
+			}
+
+			entries, err := os.ReadDir(tmpDir)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			if len(entries) != 0 {
+				t.Errorf("expected no files to be created, got %d", len(entries))
+			}
+		})
+	}
+}
+
+func TestKeyGenerateBitsSelectsCurve(t *testing.T) {
+	if _, err := exec.LookPath("ssh-keygen"); err != nil {
+		t.Skip("ssh-keygen not available")
+	}
+
+	defer trellis.LoadFixtureProject(t)()
+	trellis := trellis.NewTrellis()
+
+	tmpDir := t.TempDir()
+
+	ui := cli.NewMockUi()
+	keyGenerateCommand := NewKeyGenerateCommand(ui, trellis)
+
+	code := keyGenerateCommand.Run([]string{"--type", "ecdsa", "--bits", "521", "--path", tmpDir, "--no-github"})
+
+	if code != 0 {
+		t.Errorf("expected code %d to be %d", code, 0)
+	}
+
+	publicKey, err := os.ReadFile(filepath.Join(trellis.Path, "public_keys", "trellis_example_com_ecdsa.pub"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if !strings.HasPrefix(string(publicKey), "ecdsa-sha2-nistp521 ") {
+		t.Errorf("expected public key to start with %q, got %q", "ecdsa-sha2-nistp521 ", string(publicKey))
+	}
+}
+
+func TestSSHKeyTypeDefaultBitsAreValid(t *testing.T) {
+	for _, keyType := range sshKeyTypes {
+		t.Run(keyType.name, func(t *testing.T) {
+			bits, err := keyType.resolveBits("", false)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			if keyType.sizes == nil {
+				return
+			}
+
+			if _, err := keyType.resolveBits(strconv.Itoa(bits), true); err != nil {
+				t.Errorf("expected default size %d to be valid: %v", bits, err)
+			}
+		})
+	}
+}
+
+func TestKeyGenerateHelpHasNoPlaceholders(t *testing.T) {
+	keyGenerateCommand := NewKeyGenerateCommand(cli.NewMockUi(), trellis.NewMockTrellis(false))
+
+	if strings.Contains(keyGenerateCommand.Help(), "{{") {
+		t.Errorf("expected help %q not to contain unreplaced placeholders", keyGenerateCommand.Help())
 	}
 }
 

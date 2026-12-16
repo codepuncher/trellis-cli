@@ -9,6 +9,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/fatih/color"
@@ -27,6 +29,8 @@ const (
 	defaultKeyType      = "ed25519"
 )
 
+const slowKeygenNoticeThresholdBits = 8192
+
 func NewKeyGenerateCommand(ui cli.Ui, trellis *trellis.Trellis) *KeyGenerateCommand {
 	c := &KeyGenerateCommand{UI: ui, Trellis: trellis}
 	c.init()
@@ -36,6 +40,7 @@ func NewKeyGenerateCommand(ui cli.Ui, trellis *trellis.Trellis) *KeyGenerateComm
 type KeyGenerateCommand struct {
 	UI           cli.Ui
 	Trellis      *trellis.Trellis
+	bitsInput    string
 	flags        *flag.FlagSet
 	keyType      string
 	knownHosts   string
@@ -53,7 +58,8 @@ func (c *KeyGenerateCommand) init() {
 	c.flags.BoolVar(&c.noGithub, "no-github", false, "Skips creating a GitHub secret and deploy key")
 	c.flags.BoolVar(&c.noProvision, "no-provision", false, "Skips provisioning the environment after key is generated")
 	c.flags.StringVar(&c.name, "name", "", "Base name of SSH key, the type is appended (Default: trellis_<site_name>).")
-	c.flags.StringVar(&c.keyType, "type", defaultKeyType, "Type of SSH key: ed25519 (default), ecdsa (384-bit) or rsa (4096-bit)")
+	c.flags.StringVar(&c.keyType, "type", defaultKeyType, "Type of SSH key: ed25519 (default), ecdsa or rsa")
+	c.flags.StringVar(&c.bitsInput, "bits", "", fmt.Sprintf("Key size in bits: %s", sshKeyBitsUsage()))
 	c.flags.StringVar(&c.knownHosts, "known-hosts", "", "Comma-separated list of SSH known hosts (optional)")
 	c.flags.StringVar(&c.path, "path", "", "Path of private key (Default: $HOME/.ssh)")
 	c.flags.StringVar(&c.provisionEnv, "provision", "", "Environment to provision after key is generated")
@@ -117,6 +123,19 @@ func (c *KeyGenerateCommand) Run(args []string) int {
 		c.name = fmt.Sprintf("trellis_%s", strings.ReplaceAll(siteName, ".", "_"))
 	}
 
+	hasBits := false
+	c.flags.Visit(func(f *flag.Flag) {
+		if f.Name == "bits" {
+			hasBits = true
+		}
+	})
+
+	bits, err := keyType.resolveBits(c.bitsInput, hasBits)
+	if err != nil {
+		c.UI.Error(err.Error())
+		return 1
+	}
+
 	c.name = fmt.Sprintf("%s_%s", c.name, keyType.name)
 	publicKeyName := fmt.Sprintf("%s.pub", c.name)
 
@@ -142,7 +161,16 @@ func (c *KeyGenerateCommand) Run(args []string) int {
 		return 1
 	}
 
-	if err := generateKey(deployKeyName, keyPath, keyType); err != nil {
+	if !keyType.isStandardBits(bits) {
+		c.UI.Warn(fmt.Sprintf("Warning: %d is not a standard %s key size (standard sizes: %s).", bits, keyType.name, joinWithOr(bitStrings(keyType.sizes.standard))))
+		c.UI.Warn("The size of the generated key is not guaranteed to match the requested size.")
+	}
+
+	if bits >= slowKeygenNoticeThresholdBits {
+		c.UI.Info(fmt.Sprintf("Generating a %d-bit %s key, this can take a while...", bits, keyType.name))
+	}
+
+	if err := generateKey(deployKeyName, keyPath, keyType, bits); err != nil {
 		c.UI.Error(err.Error())
 		return 1
 	}
@@ -279,6 +307,10 @@ Generate an RSA key instead of the default type:
 
   $ trellis key generate --type rsa
 
+Generate a key with a specific size (valid sizes: {{bitsSizes}}):
+
+  $ trellis key generate --type rsa --bits 3072
+
 Generate private key in a specific path:
 
   $ trellis key generate --path ~/my_keys
@@ -292,15 +324,19 @@ To skip provisioning, use the --no-provision option:
   $ trellis key generate --no-provision
 
 Options:
+      --bits           {{bits}}
       --known-hosts    Comma-separated list of SSH known hosts (optional)
       --name           Base name of SSH key, the type is appended (Default: trellis_<site_name>)
       --no-github      Skips creating a GitHub secret and deploy key
       --path           Path for private key (Default: $HOME/.ssh)
       --[no-]provision Name of environment to provision after key is generated
       --repo           Repository to add the GitHub secret and deploy key to (Format: OWNER/REPO)
-      --type           Type of SSH key: ed25519 (default), ecdsa (384-bit) or rsa (4096-bit)
+      --type           Type of SSH key: ed25519 (default), ecdsa or rsa
   -h, --help           show this help
 `
+
+	helpText = strings.ReplaceAll(helpText, "{{bits}}", sshKeyBitsDescription())
+	helpText = strings.ReplaceAll(helpText, "{{bitsSizes}}", sshKeyBitsUsage())
 
 	return strings.TrimSpace(helpText)
 }
@@ -317,6 +353,7 @@ func (c *KeyGenerateCommand) AutocompleteFlags() complete.Flags {
 	}
 
 	return complete.Flags{
+		"--bits":        complete.PredictNothing,
 		"--known-hosts": complete.PredictNothing,
 		"--name":        complete.PredictNothing,
 		"--no-github":   complete.PredictNothing,
@@ -335,8 +372,8 @@ func githubCLI(args ...string) error {
 	return ghCmd.Run()
 }
 
-func generateKey(name string, path string, keyType sshKeyType) error {
-	keygenArgs := append([]string{}, keyType.args...)
+func generateKey(name string, path string, keyType sshKeyType, bits int) error {
+	keygenArgs := keyType.keygenArgs(bits)
 	keygenArgs = append(keygenArgs, "-C", name, "-f", path, "-P", "")
 	sshKeygen := command.Cmd("ssh-keygen", keygenArgs)
 	sshKeygen.Stdout = io.Discard
@@ -473,15 +510,23 @@ func setSshKnownHostsSecret(sshKnownHostsSecret string, knownHosts string, repo 
 	return nil
 }
 
+type keySizes struct {
+	defaultBits int
+	allowedBits []int
+	minBits     int
+	maxBits     int
+	standard    []int
+}
+
 type sshKeyType struct {
-	name string
-	args []string
+	name  string
+	sizes *keySizes
 }
 
 var sshKeyTypes = []sshKeyType{
-	{name: "ed25519", args: []string{"-t", "ed25519"}},
-	{name: "ecdsa", args: []string{"-t", "ecdsa", "-b", "384"}},
-	{name: "rsa", args: []string{"-t", "rsa", "-b", "4096"}},
+	{name: "ed25519"},
+	{name: "ecdsa", sizes: &keySizes{defaultBits: 384, allowedBits: []int{256, 384, 521}}},
+	{name: "rsa", sizes: &keySizes{defaultBits: 4096, minBits: 3072, maxBits: 16384, standard: []int{3072, 4096, 8192}}},
 }
 
 func sshKeyTypeNames() []string {
@@ -506,4 +551,121 @@ func lookupSSHKeyType(name string) (sshKeyType, error) {
 	}
 
 	return sshKeyType{}, fmt.Errorf("Error: invalid key type %q. Valid types: %s", name, strings.Join(sshKeyTypeNames(), ", "))
+}
+
+func (t sshKeyType) resolveBits(input string, hasBits bool) (int, error) {
+	if t.sizes == nil && hasBits {
+		return 0, fmt.Errorf("Error: --bits cannot be used with %s keys (the size is fixed). Use --type %s", t.name, joinWithOr(sizedSSHKeyTypeNames()))
+	}
+
+	if t.sizes == nil {
+		return 0, nil
+	}
+
+	if !hasBits {
+		return t.sizes.defaultBits, nil
+	}
+
+	bits, err := strconv.Atoi(strings.TrimSpace(input))
+	if err != nil {
+		return 0, fmt.Errorf("Error: invalid --bits value %q. Use a whole number", input)
+	}
+
+	if len(t.sizes.allowedBits) > 0 && !slices.Contains(t.sizes.allowedBits, bits) {
+		return 0, fmt.Errorf("Error: invalid %s key size %d. Valid sizes: %s", t.name, bits, strings.Join(bitStrings(t.sizes.allowedBits), ", "))
+	}
+
+	if len(t.sizes.allowedBits) == 0 && (bits < t.sizes.minBits || bits > t.sizes.maxBits) {
+		return 0, fmt.Errorf("Error: invalid %s key size %d. Must be between %d and %d", t.name, bits, t.sizes.minBits, t.sizes.maxBits)
+	}
+
+	return bits, nil
+}
+
+func (t sshKeyType) isStandardBits(bits int) bool {
+	if t.sizes == nil || len(t.sizes.standard) == 0 {
+		return true
+	}
+
+	return slices.Contains(t.sizes.standard, bits)
+}
+
+func (t sshKeyType) keygenArgs(bits int) []string {
+	args := []string{"-t", t.name}
+	if t.sizes == nil {
+		return args
+	}
+
+	return append(args, "-b", strconv.Itoa(bits))
+}
+
+func (s keySizes) usage() string {
+	if len(s.allowedBits) > 0 {
+		return joinWithOr(bitStrings(s.allowedBits))
+	}
+
+	usage := fmt.Sprintf("%d to %d", s.minBits, s.maxBits)
+	if len(s.standard) == 0 {
+		return usage
+	}
+
+	return fmt.Sprintf("%s (standard sizes %s)", usage, joinWithOr(bitStrings(s.standard)))
+}
+
+func sizedSSHKeyTypeNames() []string {
+	names := []string{}
+	for _, keyType := range sshKeyTypes {
+		if keyType.sizes == nil {
+			continue
+		}
+
+		names = append(names, keyType.name)
+	}
+
+	return names
+}
+
+func sshKeyBitsUsage() string {
+	usages := []string{}
+	for _, keyType := range sshKeyTypes {
+		if keyType.sizes == nil {
+			continue
+		}
+
+		usages = append(usages, fmt.Sprintf("%s %s", keyType.name, keyType.sizes.usage()))
+	}
+
+	return strings.Join(usages, "; ")
+}
+
+func sshKeyBitsDescription() string {
+	defaults := []string{}
+	for _, keyType := range sshKeyTypes {
+		if keyType.sizes == nil {
+			continue
+		}
+
+		defaults = append(defaults, fmt.Sprintf("%d for %s", keyType.sizes.defaultBits, keyType.name))
+	}
+
+	return fmt.Sprintf("Key size in bits for %s (Default: %s)", joinWithOr(sizedSSHKeyTypeNames()), strings.Join(defaults, ", "))
+}
+
+func bitStrings(bits []int) []string {
+	values := make([]string, 0, len(bits))
+	for _, value := range bits {
+		values = append(values, strconv.Itoa(value))
+	}
+
+	return values
+}
+
+func joinWithOr(items []string) string {
+	if len(items) < 2 {
+		return strings.Join(items, "")
+	}
+
+	last := len(items) - 1
+
+	return fmt.Sprintf("%s or %s", strings.Join(items[:last], ", "), items[last])
 }
